@@ -186,78 +186,6 @@ def get_date(im):
     localtime = fits.getval(im, 'LOCALTIM')
     date = localtime.split(' ')[0]
     return date.replace('/','')
-
-def create_subplots(target_dir, norm_ims, diff_ims, positions, ap):
-    """
-    A function to create a figure to check difference ims against the registered ims
-    
-    params:
-    target_dir - Path to the target directory
-    norm_ims, diff_ims - List of paths to the registered and difference images
-    pos - The (x,y) tuple of aperture photometry centroid on difference images
-    """
-    # Define iterators and arrays
-    print(ap)
-    dates = []
-    j = 0
-    
-    # Get all the dates of observations 
-    for im in norm_ims:
-        date = get_date(im)
-        if date not in dates:
-            dates += [date]
-
-    try:
-        # Create the figure in order of date
-        fig, ax = plt.subplots(2, len(dates), figsize = (30,10))
-
-        for date in sorted(dates, key=lambda x: datetime.datetime.strptime(x, '%d%m%Y')):
-            for i in range(0, len(diff_ims)):
-                dt = get_date(diff_ims[i])
-                if dt == date:
-                    norm = fits.getdata(diff_ims[i].replace('_diff', '')).astype(float)
-                    diff = fits.getdata(diff_ims[i]).astype(float)
-                    date_obs = fits.getval(diff_ims[i], 'DATE-OBS')
-                    n1 = ImageNormalize(diff, interval=ZScaleInterval(),stretch=LinearStretch())
-                    n2 = ImageNormalize(norm, interval=ZScaleInterval(),stretch=LinearStretch())
-
-                    ax[0,j].set_title(date_obs)
-                    ax[0,j].imshow(norm, norm = n2, cmap = 'inferno')
-                    ax[0,j].set_xlim(positions[0][0] - 19, positions[0][0] + 19)
-                    ax[0,j].set_xticks(np.arange(positions[0][0] - 19, positions[0][0] + 19, 10))
-                    ax[0,j].set_ylim(positions[0][1] - 19, positions[0][1] + 19)
-                    ax[0,j].set_yticks(np.arange(positions[0][1] - 19, positions[0][1] + 19, 10))
-
-                    ax[1,j].imshow(diff, norm = n1, cmap = 'inferno')
-                    ax[1,j].set_xlim(positions[0][0] - 19, positions[0][0] + 19)
-                    ax[1,j].set_xticks(np.arange(positions[0][0] - 19, positions[0][0] + 19, 10))
-                    ax[1,j].set_ylim(positions[0][1] - 19, positions[0][1] + 19)
-                    ax[1,j].set_yticks(np.arange(positions[0][1] - 19, positions[0][1] + 19, 10))
-                    ax[1,j].add_artist(plt.Circle(positions[0], ap, color='cyan', fill=False, alpha = 1))
-
-                    j = j + 1
-                    break
-
-        plt.tight_layout()
-        fig.savefig(os.path.join(target_dir, 'Diff_Check.png'))
-    except:
-        print('Only one night of data detected... You can check with DS9 instead!')
-
-def plot_lc(phot_df, target_dir):
-    """
-    Convenience function to make a basic plot of the light curve extracted with DIA
-    """
-    phot_df = phot_df[phot_df.Mag_Er < 0.15]
-    plt.close('all')
-    fig, ax = plt.subplots()
-    ax.errorbar(x=phot_df['JD'].values, y = phot_df['Mag'].values, yerr = phot_df['Mag_Er'].values,\
-                 fmt = '.', color = 'cornflowerblue')
-    ax.invert_yaxis()
-    ax.set_xlabel('JD [days]', fontsize = 14)
-    ax.set_ylabel('Magnitude', fontsize = 14)
-    ax.grid(alpha = 0.2)
-    fig.tight_layout()
-    fig.savefig(os.path.join(target_dir, 'DIA_LC.png'))
            
 def onclick(event):
     """
@@ -276,121 +204,181 @@ def on_esc(event):
         fig.canvas.mpl_disconnect(binding_id)
         plt.close('all')
                        
-def register_ims_aa(im_list, ref_im, x,y, verbose):
+def register_ims_aa(im_list, ref_im, x, y, size, verbose):
     """
-    A function to register images to the same pixel coordinate grid using AstroAlign
+    Register images to the same pixel coordinate grid using AstroAlign,
+    then crop to a square subframe centred on the target.
+
+    Parameters:
+    im_list - List of image paths
+    ref_im - Reference image
+    x, y - Target coordinates on the original reference image
+    size - Desired square subframe size in pixels
+    verbose - Print progress (y/n)
     """
+
     # Convert to integers for slicing
     x_int = int(x)
     y_int = int(y)
-    
+
+    # Calculate subframe boundaries
+    half_size = size // 2
+    x_min = x_int - half_size
+    x_max = x_min + size
+    y_min = y_int - half_size
+    y_max = y_min + size
+
     # Load in the reference frame data
     ref_data = fits.getdata(ref_im).astype(float)
     ref_header = fits.getheader(ref_im)
     ref_wcs = wcs.WCS(ref_header)
+
+    # Check that the requested subframe fits inside the reference image
+    ny, nx = ref_data.shape
+    if x_min < 0 or y_min < 0 or x_max > nx or y_max > ny:
+        raise ValueError(
+            f"Requested {size}x{size} subframe centred at "
+            f"({x_int}, {y_int}) extends beyond the reference image "
+            f"boundaries ({nx}, {ny})."
+        )
+
     ref_mask = ref_data > 30000
     ref_mask = ndimage.binary_dilation(ref_mask, iterations=10)
     masked_ref = np.ma.masked_array(ref_data, ref_mask)
-    
+
     # Iterate through frames in list and register
     for im in im_list:
         if verbose == 'y' or verbose == 'Y':
             print('Working on frame: {:} \n'.format(im))
-        
+
         # Get the header information and data from current image
         im_header = fits.getheader(im)
         source = fits.getdata(im).astype(float)
         source_wcs = wcs.WCS(im_header)
+
+        # Check image dimensions
+        if source.shape != ref_data.shape:
+            print('Image dimensions do not match reference: {:}. Skipping!\n'.format(im))
+            continue
+
         source_mask = source > 30000
         source_mask = ndimage.binary_dilation(source_mask, iterations=10)
         masked_source = np.ma.masked_array(source, source_mask)
-        
-        # Check if WCS is present and remove, as now invalid.
+
+        # Check if WCS is present and remove, as now invalid
         if source_wcs.has_celestial:
             im_header = im_header[0:(im_header.index('WCSAXES') - 4)]
-        
-        # If we aren't working on the ref im, use astroalign. Otherwise, just crop to subframe.
+
+        # Register and crop images
         if im != ref_im:
             try:
-                registered_image, footprint = aa.register(masked_source, masked_ref,\
-                                                          detection_sigma = 10, max_control_points = 200)
-                
-                registered_image = registered_image[(y_int - 250): (y_int + 250), (x_int - 250): (x_int + 250)]
+                registered_image, footprint = aa.register(
+                    masked_source,
+                    masked_ref,
+                    detection_sigma=10,
+                    max_control_points=200
+                )
+
+                # Crop registered image
+                registered_image = registered_image[y_min:y_max, x_min:x_max]
                 new_im = os.path.join(dia_dir, os.path.basename(im).replace('.fits', '_reg.fits'))
-                fits.writeto(new_im, registered_image, im_header)   
-            except:
+                fits.writeto(new_im, registered_image, im_header, overwrite=True)
+
+            except Exception as e:
                 print('Failed to register frame: {:}... Moving on! \n'.format(im))
+                print(e)
+
         else:
-            source = source[(y_int - 250): (y_int + 250), (x_int - 250): (x_int + 250)]
-            new_wcs = ref_wcs[(y_int - 250): (y_int + 250), (x_int - 250): (x_int + 250)]
+            # Crop the reference image
+            source = source[y_min:y_max, x_min:x_max]
+
+            # Update WCS for cropped reference image
+            new_wcs = ref_wcs[y_min:y_max, x_min:x_max]
             ref_header.update(new_wcs.to_header(relax=True))
             new_im = os.path.join(dia_dir, os.path.basename(im).replace('.fits', '_reg.fits'))
-            fits.writeto(new_im, source, ref_header)
+            fits.writeto(new_im, source, ref_header, overwrite=True)
         
+def perform_sub(reg_list, ref_im, x, y, size, verbose):
+    """
+    Perform image subtraction using the Adaptive Bramich algorithm.
+    Saves difference images with _diff.fits at the end.
 
-def perform_sub(reg_list, ref_im, x,y, verbose):
+    Parameters:
+    reg_list - List of registered image paths
+    ref_im - Registered reference image
+    x, y - Target coordinates on the original reference image
+    size - Subframe size in pixels
+    verbose - Print progress (y/n)
     """
-    Function to perform the image subtraction using the Adaptive Bramich algorithm.
-    Saves to a new .fits file with _diff.fits at the end. 
-    
-    params:
-    
-    reg_list - The list of paths to registered images
-    ref_im - The registered ref_im
-    
-    """
+
+    # Calculate centre of subframe
+    half_size = size // 2
+
     # Get the reference image data and mask saturated pixels
     ref_data = fits.getdata(ref_im)
-    ref_data = np.array(ref_data, dtype = "float")
+    ref_data = np.array(ref_data, dtype="float")
+
     ref_mask = ref_data > 30000
     ref_mask = ndimage.binary_dilation(ref_mask, iterations=10)
-    ref_bkg = sep.Background(ref_data, mask = ref_mask, bw = 100, bh = 100, fw = 10, fh = 10).back()
+    ref_bkg = sep.Background(ref_data, mask=ref_mask, bw=100, bh=100, fw=10, fh=10).back()
+
     masked_ref = np.ma.masked_array(ref_data - ref_bkg, ref_mask)
     ref_fwhm = fits.getval(ref_im, 'FWHM')
-    
+
     # Iterate through the list
     for im in reg_list:
         if im != ref_im:
-            if verbose == 'y' or 'Y':
+            if verbose == 'y' or verbose == 'Y':
                 print('Working on frame: {:} \n'.format(im))
-                
+
             # Get target image data and mask saturated pixels
             im_data = fits.getdata(im).astype('float')
             im_header = fits.getheader(im)
+
             im_mask = im_data > 30000
             im_mask = ndimage.binary_dilation(im_mask, iterations=10)
-            background = sep.Background(im_data, mask = im_mask, bw = 100, bh = 100, fw = 10, fh = 10).back()
+
+            background = sep.Background(im_data, mask=im_mask, bw=100, bh=100, fw=10, fh=10).back()
             masked_im = np.ma.masked_array(im_data - background, im_mask)
+
+            # Determine kernel size
             try:
                 im_fwhm = fits.getval(im, 'FWHM')
                 fwhm_diff = abs(float(im_fwhm) - float(ref_fwhm))
                 kern_size = int(((np.ceil(4*fwhm_diff)//2)*2)+1)
             except:
                 kern_size = 13
-                
+
             if kern_size < 7:
                 kern_size = 7
+
             if kern_size > 13:
                 kern_size = 13
-            
-            # Subtraction time!
-            diff_image, optimal_image, kernel, _ = optimal_system(masked_im, masked_ref,\
-                                                               kernelshape = (kern_size,kern_size), bkgdegree = None,\
-                                                               method = 'AdaptiveBramich', poly_degree = 2)
 
-            
-            # Get the kernel at the object location and find the scale factor
-            source_kernel = eval_adpative_kernel(kernel, 250 + (x - int(x)), 250 + (y - int(y)))
+            # Perform image subtraction
+            diff_image, optimal_image, kernel, _ = optimal_system(
+                masked_im,
+                masked_ref,
+                kernelshape=(kern_size, kern_size),
+                bkgdegree=None,
+                method='AdaptiveBramich',
+                poly_degree=2
+            )
+
+            # Get kernel at the object location
+            source_kernel = eval_adpative_kernel(kernel, half_size + (x - int(x)), half_size + (y - int(y)))
             scale_factor = np.sum(source_kernel)
+
             im_header['x_ob'] = x
             im_header['y_ob'] = y
             im_header['SclFac'] = scale_factor
-           
-            # Mask bad pixels and save!
+
+            # Mask bad pixels and save
             diff_image.data[diff_image.mask] = 0
-            fits.writeto(str(im).replace('.fits', '_diff.fits'), diff_image.data, im_header)
-            fits.writeto(str(im).replace('.fits', '_kernel.fits'), source_kernel, im_header)
-            fits.writeto(str(im).replace('.fits', '_bkg.fits'), background, im_header)
+
+            fits.writeto(str(im).replace('.fits', '_diff.fits'), diff_image.data, im_header, overwrite=True)
+            fits.writeto(str(im).replace('.fits', '_kernel.fits'), source_kernel, im_header, overwrite=True)
+            fits.writeto(str(im).replace('.fits', '_bkg.fits'), background, im_header, overwrite=True)
 
 def calculate_metric(dia_dir, diff_ims):
     """
@@ -462,7 +450,7 @@ def source_extract(ref_im, target_dir, sex = True):
         blocks.MedianPSF(),                 # building PSF
         blocks.psf.Moffat2D(),              # modeling PSF
         blocks.COM(),  
-        blocks.PhotutilsAperturePhotometry(apertures = np.array([1.2]), r_in = 3, r_out = 5, scale=True), # aperture photometry
+        blocks.PhotutilsAperturePhotometry(apertures = np.array([1.5]), r_in = 2, r_out = 5, scale=True), # aperture photometry
         data,
         ])
 
@@ -470,7 +458,7 @@ def source_extract(ref_im, target_dir, sex = True):
     ref = Image(ref_im)
     phot.run(ref)
     fits.setval(ref_im, keyword = 'FWHM', value = float(ref.fwhm))
-    ap = 1.2*float(ref.fwhm)
+    ap = 1.5*float(ref.fwhm)
     fltr = str(data.filter[0][0])
     
     if sex:
@@ -487,9 +475,13 @@ def source_extract(ref_im, target_dir, sex = True):
 
             # Calibrate to GAIA
             df = read_sex(cat_path, ref_im)
-            final_df = calibrate_phot(ref_im, df, fltr, target_dir, True)
-            fits.setval(ref_im, keyword='APER_RAD', value=ap)
-            final_df.to_csv(ref_im.replace('.fits', '_phot.csv'))
+            try:
+                final_df = calibrate_phot(ref_im, df, fltr, target_dir, True)
+                final_df.to_csv(ref_im.replace('.fits', '_phot.csv'))
+                fits.setval(ref_im, keyword='APER_RAD', value=ap)
+            except:
+                print('Unable to calibrate photometry... Moving on!\n')
+            
         except:
             raise
             print('SExtractor has failed! Defaulting to PhotUtils...')
@@ -511,8 +503,11 @@ def source_extract(ref_im, target_dir, sex = True):
 
             # Calibrate to GAIA
             df = pd.DataFrame(d)
-            final_df = calibrate_phot(ref_im, df, fltr, target_dir, True)
-            final_df.to_csv(ref_im.replace('.fits', '_phot.csv'))
+            try:
+                final_df = calibrate_phot(ref_im, df, fltr, target_dir, True)
+                final_df.to_csv(ref_im.replace('.fits', '_phot.csv'))
+            except:
+                print('Unable to calibrate photometry... Moving on!\n')
 
     else:
     # Make a dataframe for the source catolog
@@ -532,10 +527,12 @@ def source_extract(ref_im, target_dir, sex = True):
 
         # Calibrate to GAIA
         df = pd.DataFrame(d)
-        final_df = calibrate_phot(ref_im, df, fltr, target_dir, True)
-        final_df.to_csv(ref_im.replace('.fits', '_phot.csv'))
+        try:
+            final_df = calibrate_phot(ref_im, df, fltr, target_dir, True)
+            final_df.to_csv(ref_im.replace('.fits', '_phot.csv'))
+        except:
+            print('Unable to calibrate photometry... Moving on!\n')
             
-    
     return ap
     
 def refine_pos(abs_img, x,y):
@@ -569,8 +566,12 @@ def target_photometry(target_dir, diff_ims, ref_im, abs_img, x,y, ap):
     return: 
     None - Saves the output to a .csv
     """
-    # Function to perform the aperture photometry on diff images
     master_df = pd.DataFrame()
+    
+    # Detector properties
+    gain = 1.28        # electrons / ADU
+    read_noise = 7.10  # electrons / pixel
+    
     try:
         positions = refine_pos(abs_img, x,y)
     except:
@@ -578,7 +579,7 @@ def target_photometry(target_dir, diff_ims, ref_im, abs_img, x,y, ap):
     
     # Create aperture and annulus for bkg estimation
     aperture = CircularAperture(positions, r=ap)
-    annulus_aperture = CircularAnnulus(positions, r_in=int(ap*(3/1.2)), r_out=int(ap*(5/1.2)))
+    annulus_aperture = CircularAnnulus(positions, r_in=int(2*ap), r_out=int(5*ap))
     
     ref_data = fits.getdata(ref_im).astype(float)                                                   
     ref_header = fits.getheader(ref_im)
@@ -586,8 +587,12 @@ def target_photometry(target_dir, diff_ims, ref_im, abs_img, x,y, ap):
     ref_exp = fits.getval(ref_im, 'EXPTIME') 
     
     # Get the zeropoint
-    Zp = float(ref_header['MAG_ZP'])
-    Zp_er = float(ref_header['ZP_ER'])
+    try:
+        Zp = float(ref_header['MAG_ZP'])
+        Zp_er = float(ref_header['ZP_ER'])
+    except:
+        Zp = 0
+        Zp_er = 0
     
     ref_table = aperture_photometry(ref_data, aperture)
     ref_bkg = ApertureStats(ref_data, annulus_aperture).median
@@ -609,13 +614,38 @@ def target_photometry(target_dir, diff_ims, ref_im, abs_img, x,y, ap):
             fwhm = np.nan
         exp = fits.getval(diff, 'EXPTIME')
         
+        # Load OIS kernel
+        source_kernel = fits.getdata(str(diff).replace('_diff.fits', '_kernel.fits'))
+        kernel_sq_sum = np.sum(source_kernel**2)
+        n_pix = aperture.area
+        
         # Do photometry! Suited to 50cm with rn = 7.1 and g = 1.8
         phot_table = aperture_photometry(data, aperture)
         diff_bkg = ApertureStats(data, annulus_aperture).median
         phot_table['Diff. Bkg'] = diff_bkg
-        phot_table['Diff. Flux'] = (phot_table['aperture_sum'] - diff_bkg*aperture.area)/scale_factor
-        phot_table['Flux'] = phot_table['Diff. Flux'] + ref_flux
-        phot_table['Flux_Er'] = np.sqrt(phot_table['Flux'] + (aperture.area*(1+1/annulus_aperture.area))*(ref_bkg + (7.10**2) + (1.28**2)/2))
+        phot_table['Diff. Flux'] = (phot_table['aperture_sum'] - diff_bkg*aperture.area) / scale_factor
+        phot_table['Flux'] = np.maximum(phot_table['Diff. Flux'] + ref_flux, 0)
+
+        # -----------------------------------------
+        # Uncertainty calculation
+        # -----------------------------------------
+        # Load corresponding SEP background image
+        science_bkg_file = diff.replace('_diff.fits', '_bkg.fits')
+        science_bkg_data = fits.getdata(science_bkg_file).astype(float)
+        science_bkg = ApertureStats(science_bkg_data, annulus_aperture).median
+
+        # Source photon noise (approximation)
+        source_variance = (np.maximum(phot_table['Diff. Flux'] - diff_bkg*n_pix, 0) / (gain * scale_factor**2))
+
+        # Science + convolved reference sky noise
+        bkg_variance = (science_bkg + ref_bkg * kernel_sq_sum) * n_pix / (gain * scale_factor**2)
+
+        # Science + convolved reference read noise
+        read_variance = (n_pix * (read_noise / gain)**2 * (1 + kernel_sq_sum) / scale_factor**2)
+        flux_variance = (source_variance + bkg_variance + read_variance)
+
+        # Populate the rest of the table
+        phot_table['Flux_Er'] = np.sqrt(flux_variance)
         phot_table['Mag'] = np.round(Zp - 2.5*np.log10(phot_table['Flux']),3)
         phot_table['Mag_Er'] = np.round(np.sqrt((Zp_er**2) + ((2.5/np.log(10))*(phot_table['Flux_Er']/phot_table['Flux']))**2),3)
         phot_table['JD'] = float(Time(date_obs, format='isot', scale='utc').jd)
@@ -630,6 +660,78 @@ def target_photometry(target_dir, diff_ims, ref_im, abs_img, x,y, ap):
     plot_lc(master_df, target_dir)
     
     return positions
+
+def create_subplots(target_dir, norm_ims, diff_ims, positions, ap):
+    """
+    A function to create a figure to check difference ims against the registered ims
+    
+    params:
+    target_dir - Path to the target directory
+    norm_ims, diff_ims - List of paths to the registered and difference images
+    pos - The (x,y) tuple of aperture photometry centroid on difference images
+    """
+    # Define iterators and arrays
+    print(ap)
+    dates = []
+    j = 0
+    
+    # Get all the dates of observations 
+    for im in norm_ims:
+        date = get_date(im)
+        if date not in dates:
+            dates += [date]
+
+    try:
+        # Create the figure in order of date
+        fig, ax = plt.subplots(2, len(dates), figsize = (30,10))
+
+        for date in sorted(dates, key=lambda x: datetime.datetime.strptime(x, '%d%m%Y')):
+            for i in range(0, len(diff_ims)):
+                dt = get_date(diff_ims[i])
+                if dt == date:
+                    norm = fits.getdata(diff_ims[i].replace('_diff', '')).astype(float)
+                    diff = fits.getdata(diff_ims[i]).astype(float)
+                    date_obs = fits.getval(diff_ims[i], 'DATE-OBS')
+                    n1 = ImageNormalize(diff, interval=ZScaleInterval(),stretch=LinearStretch())
+                    n2 = ImageNormalize(norm, interval=ZScaleInterval(),stretch=LinearStretch())
+
+                    ax[0,j].set_title(date_obs)
+                    ax[0,j].imshow(norm, norm = n2, cmap = 'inferno')
+                    ax[0,j].set_xlim(positions[0][0] - 19, positions[0][0] + 19)
+                    ax[0,j].set_xticks(np.arange(positions[0][0] - 19, positions[0][0] + 19, 10))
+                    ax[0,j].set_ylim(positions[0][1] - 19, positions[0][1] + 19)
+                    ax[0,j].set_yticks(np.arange(positions[0][1] - 19, positions[0][1] + 19, 10))
+
+                    ax[1,j].imshow(diff, norm = n1, cmap = 'inferno')
+                    ax[1,j].set_xlim(positions[0][0] - 19, positions[0][0] + 19)
+                    ax[1,j].set_xticks(np.arange(positions[0][0] - 19, positions[0][0] + 19, 10))
+                    ax[1,j].set_ylim(positions[0][1] - 19, positions[0][1] + 19)
+                    ax[1,j].set_yticks(np.arange(positions[0][1] - 19, positions[0][1] + 19, 10))
+                    ax[1,j].add_artist(plt.Circle(positions[0], ap, color='cyan', fill=False, alpha = 1))
+
+                    j = j + 1
+                    break
+
+        plt.tight_layout()
+        fig.savefig(os.path.join(target_dir, 'Diff_Check.png'))
+    except:
+        print('Only one night of data detected... You can check with DS9 instead!')
+
+def plot_lc(phot_df, target_dir):
+    """
+    Convenience function to make a basic plot of the light curve extracted with DIA
+    """
+    phot_df = phot_df[phot_df.Mag_Er < 0.2]
+    plt.close('all')
+    fig, ax = plt.subplots()
+    ax.errorbar(x=phot_df['JD'].values, y = phot_df['Mag'].values, yerr = phot_df['Mag_Er'].values,\
+                 fmt = '.', color = 'cornflowerblue')
+    ax.invert_yaxis()
+    ax.set_xlabel('JD [days]', fontsize = 14)
+    ax.set_ylabel('Magnitude', fontsize = 14)
+    ax.grid(alpha = 0.2)
+    fig.tight_layout()
+    fig.savefig(os.path.join(target_dir, 'DIA_LC.png'))
                        
 if __name__ == '__main__':
     # ---------------------- Part 1 - SETUP ---------------------------------------------------------
@@ -642,6 +744,7 @@ if __name__ == '__main__':
     # Set up the parser
     parser = argparse.ArgumentParser(description='Perform DIA analysis on images in folder')
     parser.add_argument('Path', help='The path to folder containing .fits files.')
+    parser.add_argument('Size', type=int, default=500, help='Size of square subframe in pixels (default = 500).')
     parser.add_argument('Visual', type=str, help='Visually choose object? (y/n)')
     parser.add_argument('AutoRef', type=str, help='Find the best reference automatically? (y/n)')
     parser.add_argument('Stack', type=str, help='Stack the best frames? If integer, will stack that amount of frames. (int or n/N)')
@@ -655,6 +758,14 @@ if __name__ == '__main__':
     if not os.path.isdir(target_dir):
         print("This directory doesn't exist!")
         raise SystemExit(1)
+
+    size = pargs.Size
+
+    if size <= 0:
+        parser.error('size must be a positive integer.')
+
+    if size % 2 != 0:
+        parser.error('size must be an even integer.')
     
     # Define some paths
     dia_dir = os.path.join(target_dir, 'DIA')
@@ -712,7 +823,7 @@ if __name__ == '__main__':
         # Start image registration in parallel
         print('Performing image registration. Please wait... \n')
         for im in im_list:
-            args += [([im], best_im, x, y, 'y')]
+            args += [([im], best_im, x, y, size, 'y')]
 
         p.starmap(register_ims_aa, args)
         p.close()
@@ -730,15 +841,15 @@ if __name__ == '__main__':
         # Time to perform subtraction in parallel
         print('Performing image subtraction. Please wait... \n')
         reg_list = glob.glob(os.path.join(dia_dir, '*reg.fits'))
-
+        
         for im in reg_list:
-            args2 += [([im], ref_im, x, y, 'y')]
+            args2 += [([im], ref_im, x, y, size, 'y')]
 
         q.starmap(perform_sub, args2)
         q.terminate()
 
         # Set it to be the centre of new images, i.e im.shape/2
-        x,y = 250,250
+        x, y = size // 2, size // 2
     
     # ---------------------- Part 3 - Photometry  ---------------------------------------------------------
     else:
