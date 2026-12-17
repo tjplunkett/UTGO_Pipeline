@@ -26,6 +26,8 @@ from datetime import datetime
 import shutil
 import subprocess
 from astropy.time import Time
+import logging
+import sys
 
 # Set up the parser
 parser = argparse.ArgumentParser(description='Perform automatic reduction on images')
@@ -35,6 +37,7 @@ parser.add_argument('verbose', type=str, help='Do you want information on what i
 args = parser.parse_args()
 
 # Define the paths
+pipeline_dir = '/home/obs/UTGO_Pipeline'
 dir_df = pd.read_csv('/home/obs/UTGO_Pipeline/directories.csv')
 target_dir = os.path.abspath(args.night_folder)
 calib_dir = os.path.abspath(dir_df.cal_dir[0])
@@ -64,6 +67,36 @@ if not os.path.isdir(calib_dir):
 if not os.path.isdir(end_dir):
     print("This directory doesn't exist!")
     raise SystemExit(1)
+
+# --------------------------------------------------------
+# SET UP LOGGING
+log_dir = os.path.join(pipeline_dir, 'Logs')
+os.makedirs(log_dir, exist_ok=True)
+
+# Use the observing folder name as the log date
+log_date = os.path.basename(os.path.normpath(args.night_folder))
+log_file = os.path.join(log_dir, f'autored_{log_date}.log')
+
+# Create logger
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+logger.handlers.clear()
+formatter = logging.Formatter('%(asctime)s | %(levelname)s | %(message)s', datefmt='%H:%M:%S')
+
+# File handler
+file_handler = logging.FileHandler(log_file, mode='w')
+file_handler.setFormatter(formatter)
+
+# Console handler
+console_handler = logging.StreamHandler(sys.stdout)
+console_handler.setFormatter(formatter)
+logger.addHandler(file_handler)
+logger.addHandler(console_handler)
+logger.info('=' * 60)
+logger.info('STARTING AUTOMATIC REDUCTION')
+logger.info('Target directory: %s', args.night_folder)
+logger.info('On-the-fly mode: %s', args.on_the_fly)
+logger.info('=' * 60)
     
 # Define necessary functions
 def event_type(ob):
@@ -77,24 +110,20 @@ def event_type(ob):
     fin_dir - The directory to send files to
     """
     fin_dir = other_dir 
-    
     for name in transit_names:
         if name in ob:
             fin_dir = transit_dir  
-    
     for name in ulens_names:
         if name in ob:
             fin_dir = ulens_dir
-    
     for name in multimess_names:
         if name in ob:
             fin_dir = multimess_dir
-    
     return fin_dir
 
 # --------------------------------------------------------
-
-### SECTION 1 - Find the right calibration frames to use 
+### SECTION 1 - Find the right calibration frames to use
+logger.info('SEARCHING FOR CALIBRATION FRAMES... \n')
 
 # Determine which flats to use
 if args.verbose == 'y':
@@ -170,11 +199,12 @@ for light_exp in exp_list:
     for dark_fldr in dark_folders:
         dark_str = os.path.basename(dark_fldr)
         dark_date = datetime.strptime(dark_str, '%d%m%Y').date()
-        
-        if closest_dark == '':
-            closest_d_date = dark_date
-            closest_dark = dark_fldr
-        elif im_date - dark_date < im_date - closest_d_date:
+
+        if dark_date <= im_date:
+            if closest_dark == '':
+                closest_d_date = dark_date
+                closest_dark = dark_fldr
+            elif im_date - dark_date < im_date - closest_d_date:
                 closest_d_date = dark_date
                 closest_dark = dark_fldr
     
@@ -188,23 +218,21 @@ closest_bias = ''
 for bias_fldr in bias_folders:
     bias_str = os.path.basename(bias_fldr)
     bias_date = datetime.strptime(bias_str, '%d%m%Y').date()
-        
-    if closest_bias == '':
-        closest_b_date = bias_date
-        closest_bias = bias_fldr
-    elif im_date - dark_date < im_date - closest_b_date:
-        closest_b_date = bias_date
-        closest_bias = bias_fldr
 
-# ----------------------------------------------------
-    
+    if bias_date <= im_date:
+        if closest_bias == '':
+            closest_b_date = bias_date
+            closest_bias = bias_fldr
+        elif im_date - bias_date < im_date - closest_b_date:
+            closest_b_date = bias_date
+            closest_bias = bias_fldr
+
+# ----------------------------------------------------    
 ### SECTION 2 - Trimming calibration frames
-if args.verbose == 'y':
-        print('COMMENCING THE CALIBRATION PHASE... \n')
+logger.info('COMMENCING THE CALIBRATION PHASE... \n')
 
 all_darks = []
 master_darks = []
-
 master_bias = glob.glob(os.path.join(closest_bias, 'Master_Bias_*.fits'))
 
 for drk_fldr in dark_fldr_list:
@@ -282,20 +310,16 @@ for im in fm.all_images:
 
 #--------------------------------------------------------------------------------------
 ### SECTION 3 - Calibration/Reduction
-
 # Create folders for each object to eventually move to
 if not os.path.isdir(multimess_dir):
     os.mkdir(multimess_dir)
-
 if not os.path.isdir(ulens_dir):
     os.mkdir(ulens_dir)
-    
 if not os.path.isdir(transit_dir):
     os.mkdir(transit_dir)
-    
 if not os.path.isdir(other_dir):
     os.mkdir(other_dir)
-
+    
 for o in object_arr:
     final_dir = event_type(o)
     obj_path = os.path.join(final_dir, o.replace(' ','_'))
@@ -329,23 +353,35 @@ for pth in dim_arr:
                 master_dark = glob.glob(os.path.join(pth, str('Master_Dark*'+str(int(dark_exp))+'s*.fits')))             
 
                 # Define calibration sequence from raw files to reduced
+                # Case 1 - On the fly, no bad pixel masking
                 if args.on_the_fly == 'y' and len(flat_list) != 0 and len(dark_list)!= 0:
+                    print('On the fly mode -  Skipping bad pixel masking...')
                     Calibrate = Sequence([
                     blocks.Calibration(darks=master_dark, bias=master_bias, flats=flat_list),
                     blocks.SaveReduced(destination=pth, overwrite=True),
                     ])
-                elif len(flat_list) != 0 and len(dark_list)!= 0:
+
+                # Case 2 - Full bad pixel masking, when exposure are greater than 10 s (otherwise fails/takes a long time)
+                elif len(flat_list) != 0 and len(dark_list)!= 0 and float(dark_exp) > 10.0:
                     Calibrate = Sequence([
                     blocks.Calibration(darks=master_dark, bias=master_bias, flats=flat_list),
                     blocks.CleanBadPixels(darks = dark_list),
                     blocks.SaveReduced(destination=pth, overwrite=True),
                     ])
 
-                
+                # Case 3 - No bad pixel masking as exposure is too short
+                elif len(flat_list) != 0 and len(dark_list)!= 0:
+                    print('Exposure time is too short - skipping bad pixel masking...')
+                    Calibrate = Sequence([
+                    blocks.Calibration(darks=master_dark, bias=master_bias, flats=flat_list),
+                    blocks.SaveReduced(destination=pth, overwrite=True),
+                    ])
+
+                # Run calibration
                 if len(im_list) != 0 and len(flat_list) != 0 and len(dark_list) != 0:
                     Calibrate.run(im_list)
                 else:
-                    print('UNABLE TO CALIBRATE THE FOLLOWING IMAGES: {:}. MOVING ON! \n'.format(im_list))
+                    logger.info('UNABLE TO CALIBRATE THE FOLLOWING IMAGES: {:}. MOVING ON! \n'.format(im_list))
 
                 # Create a list of reduced images, then changes the image type to 'light' from 'reduced' 
                 # Also, sort into object folders as we go
@@ -370,7 +406,7 @@ for pth in dim_arr:
                     final_dir = event_type(ob)
                     ob_path = os.path.join(final_dir, ob)
 
-                    if ob == 'Entered Coordinates':
+                    if ob == 'Entered_Coordinates':
                         ob_path = ob_path.replace(' ','_')
                         date_path = os.path.join(ob_path, date_str.replace('/',''))
                         obdim_path = os.path.join(date_path, dm_str)
@@ -400,18 +436,25 @@ for pth in dim_arr:
 
 #--------------------------------------------------------------------------------------
 ### SECTION 4 - Nightly Summaries and Astrometry (optional)
-
 if args.on_the_fly == 'n' or args.on_the_fly == 'N': 
-    if args.verbose == 'y':
-        print('\n PERFORMING ASTROMETRY AND PRODUCING NIGHTLY SUMMARIES... \n')  
+    logger.info('PERFORMING ASTROMETRY AND PRODUCING NIGHTLY SUMMARIES... \n')  
        
     for o in object_arr:
+        logger.info('Working on {:} \n'.format(o))
+        o = o.replace(' ', '_')
         final_dir = event_type(o)
         obj_path = os.path.join(final_dir, o)
         cmd = 'python /home/obs/UTGO_Pipeline/run_astrometry.py ' + str(obj_path) + ' H50 n'
-        process = subprocess.Popen([cmd], shell=True)
-        process.wait()
-        
+        try:
+            result = subprocess.run(cmd, shell=True, capture_output=True, text=True, check=True)
+            if result.stdout:
+                logger.info('Astrometry output:\n%s', result.stdout)
+        except subprocess.CalledProcessError as e:
+            logger.error('Astrometry failed with return code %s', e.returncode)
+            logger.error('STDOUT:\n%s', e.stdout)
+            logger.error('STDERR:\n%s', e.stderr)
+            continue
+    
         # For each new object, gather files of each dimension and filter, create summaries
         for dim in glob.glob(os.path.join(obj_path, '*x*')):
             fm_object = FitsManager(dim, depth = 1)
@@ -434,7 +477,7 @@ if args.on_the_fly == 'n' or args.on_the_fly == 'N':
                             if fl not in proc_files:
                                 file_lst += [fl]
                                
-                        if len(file_lst) != 0:   
+                        if len(file_lst) != 0:
                             best_imgs, ap, bkg  = make_summary(obj_fltr_fldr, file_lst, date_str.replace('/',''))
                             if len(best_imgs) > 1 and ap != 0.0 and bkg != 0:
                                 try:
@@ -460,9 +503,9 @@ if args.on_the_fly == 'n' or args.on_the_fly == 'N':
                                                         
                                 except:
                                     #raise
-                                    print('\n\n UNABLE TO PRODUCE SUMMARY FOR {:} IN {:} ON NIGHT: {:}... MOVING ON!'.format(o,fltr, date_str))
+                                    logger.exception('\n\n UNABLE TO PRODUCE SUMMARY FOR {:} IN {:} ON NIGHT: {:}... MOVING ON!'.format(o,fltr, date_str))
                             else:
-                                print('\n\n NOT ENOUGH IMAGES! ABORTING SUMMARY FOR {:} IN {:} ON NIGHT: {:}... MOVING ON!'.format(o,fltr, date_str))
+                                logger.info('\n\n NOT ENOUGH IMAGES! ABORTING SUMMARY FOR {:} IN {:} ON NIGHT: {:}... MOVING ON!'.format(o,fltr, date_str))
                                 
                             proc_files += file_lst
                 
@@ -490,10 +533,9 @@ if args.on_the_fly == 'n' or args.on_the_fly == 'N':
                                             fits.setval(sub_stack, keyword='APER_RAD', value=float(ap))
                                             exp_list += [exp]
                             except:
-                                #raise
-                                print('\n\n UNABLE TO PRODUCE SUMMARY FOR {:} IN {:} ON NIGHT: {:}... MOVING ON!'.format(o,fltr, date_str))
+                                logger.exception('\n\n UNABLE TO PRODUCE SUMMARY FOR {:} IN {:} ON NIGHT: {:}... MOVING ON!'.format(o,fltr, date_str))
                         else:
-                            print('\n\n NOT ENOUGH IMAGES! ABORTING SUMMARY FOR {:} IN {:} ON NIGHT: {:}... MOVING ON!'.format(o,fltr, date_str))
+                            logger.info('\n\n NOT ENOUGH IMAGES! ABORTING SUMMARY FOR {:} IN {:} ON NIGHT: {:}... MOVING ON!'.format(o,fltr, date_str))
                             
                         proc_files = all_files
                 
@@ -501,16 +543,14 @@ if args.on_the_fly == 'n' or args.on_the_fly == 'N':
                     new_proc_df = pd.DataFrame({'Files': proc_files})
                     new_proc_df.to_csv(os.path.join(obj_fltr_fldr, 'proc_files.csv'))
 
-                    upload_cmd = 'python /home/obs/UTGO_Pipeline/uploader.py ' + str(obj_fltr_fldr) + ' ' + str(o) + ' y n'
+                    upload_cmd = 'python /home/obs/UTGO_Pipeline/uploader.py ' + str(obj_fltr_fldr) + ' reduced ' + str(o) + ' y n'
                     try:
                         upload_process = subprocess.Popen([upload_cmd], shell = True)
                         upload_process.wait()
                     except:
-                        print('\n\n UNABLE TO UPLOAD TO ARCSECOND.IO PORTAL... MOVING ON!')
-                        
-                                         
-if args.verbose == 'y':
-    print('AUTO-REDUCTION IS COMPLETE! HISTORY HAS BEEN ADDED TO FITS HEADER.')    
+                        logger.exception('\n\n UNABLE TO UPLOAD TO ARCSECOND.IO PORTAL... MOVING ON!')
+
+logger.info('AUTO-REDUCTION IS COMPLETE! HISTORY HAS BEEN ADDED TO FITS HEADER.')    
 
         
     

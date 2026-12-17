@@ -36,7 +36,6 @@ def get_center(img):
     return:
     center - A list containing the RA and DEC of the center
     """
-
     header = getheader(img)
     ra, dec = header["OBJCTRA"], header["OBJCTDEC"]
     date_img = Time(header['DATE-OBS'], format='isot', scale='utc')
@@ -55,18 +54,20 @@ def set_wcs(img, pix_size):
     pix_size - The pixel scale in arcseconds
     
     """
-    
     # This function is based on astrometry.net, let's start to print some information
     #nameproc = int(multi.current_process().name.split("-")[1]) - 1
     start = time.localtime(time.time())
     print('Processing', os.path.basename(img), 'at', time.asctime(start))
-
-    pix_low, pix_high = str(pix_size * 0.99), str(pix_size * 1.01)
-    
+    pix_low, pix_high = str(pix_size * 0.95), str(pix_size * 1.05)
     center = get_center(img)
-    print(center)
-    command = '/usr/local/astrometry/bin/solve-field --fits -Op -l 300 -t 3 -5 2.0 -u app -z 2' + ' -L ' + pix_low + ' -H ' + pix_high + ' -3 ' + str(center[0]) + ' -4 ' + str(center[1]) + ' ' + img
-    
+    exp = float(fits.getval(img, 'EXPTIME'))
+
+    # If exposure is less than 10 s, do not downsample image (-z = 1)
+    if exp <= 10:
+        command = '/usr/local/astrometry/bin/solve-field --fits -Op -l 60 -t 3 -5 1.0 -u app -z 1' + ' -L ' + pix_low + ' -H ' + pix_high + ' -3 ' + str(center[0]) + ' -4 ' + str(center[1]) + ' ' + img
+    else:
+        command = '/usr/local/astrometry/bin/solve-field --fits -Op -l 60 -t 3 -5 2.0 -u app -z 2' + ' -L ' + pix_low + ' -H ' + pix_high + ' -3 ' + str(center[0]) + ' -4 ' + str(center[1]) + ' ' + img
+                
     process = sub.Popen([command], shell=True)
     process.wait()
 
@@ -117,10 +118,12 @@ if __name__ == '__main__':
         raise SystemExit(1)
     
     # Start action
-    fm = FitsManager(target_dir, depth=5)
+    fm = FitsManager(target_dir, depth=2)
     
     if args.telescope == 'H50' or 'Planewave 50cm' or 'Harlingten 50cm':
-        pix_size = 0.8
+        pix_size = 0.80
+    if args.telescope == 'Planewave_Zyla' or 'Zyla':
+        pix_size = 0.768
     else:
         print('Unidentified telescope!')
         raise SystemExit(1)
