@@ -83,141 +83,243 @@ def make_stack(target_dir, objct, best_ims, bkg, date):
 
         return output_file
            
+
 def make_summary(target_dir, file_list, date):
     """
-    Make a statistics file with FWHM, Bkg, etc for each image from a night of observing.
-    
-    params:
-    target_dir - The target directory
-    file_list - The list of file paths of images
-    date - The date of observations
+    Produce a nightly summary containing image statistics.
+
+    Select the five images with the smallest FWHM for stacking.
+
+    Background measurements are calculated in ADU/s and
+    converted to ADU using the exposure time of each
+    corresponding image.
+
+    Parameters
+    ----------
+    target_dir : str
+        Target directory.
+    file_list : list
+        List of FITS image paths.
+    date : str
+        Observation date.
+
+    Returns
+    -------
+    best_ims : list
+        Selected images for stacking.
+    med_fwhm : float
+        Median FWHM of selected images in pixels.
+    med_bkg : float
+        Median background level of selected images in ADU.
     """
-    # Initialise lists to contain info
+
+    # Initialise lists
     bkg = []
+    exposure_times = []
     jd = []
     airmass = []
     good_ims = []
     best_ims = []
     n_stars = []
     best_bkgs = []
+
     med_fwhm = 0.0
     med_bkg = 0.0
 
-    # Safety
-    if not os.path.isdir(os.path.join(target_dir, 'Nightly_Summaries')):
-        os.mkdir(os.path.join(target_dir, 'Nightly_Summaries'))
-    
-    # Define method to retrieve stats
-    fwhm_data = blocks.Get("fwhm")
-    get_stars = blocks.Get("sources")
-    
+    # Safety checks
+    summary_dir = os.path.join(target_dir, 'Nightly_Summaries')
+    os.makedirs(summary_dir, exist_ok=True)
+
+    if len(file_list) == 0:
+        print(f'No images found for {date}.')
+        return best_ims, med_fwhm, med_bkg
+
+    # Define Prose methods
+    fwhm_data = blocks.Get('fwhm')
+    get_stars = blocks.Get('sources')
+
     NSTARS = Sequence([
-        blocks.detection.PointSourceDetection(), # stars detection
+        blocks.detection.PointSourceDetection(),
         get_stars,
     ])
-    
+
     PSF = Sequence([
-        blocks.detection.PointSourceDetection(n=10),  # stars detection
-        blocks.Cutouts(clean = True), # making stars cutouts
-        blocks.MedianPSF(),            # building PSF
-        blocks.psf.Moffat2D(),     # modeling PSF
+        blocks.detection.PointSourceDetection(n=10),
+        blocks.Cutouts(clean=True),
+        blocks.MedianPSF(),
+        blocks.psf.Moffat2D(),
         fwhm_data,
     ])
 
-    # Get object
+    # Get object name
     obj = fits.getval(file_list[0], 'OBJECT')
-    obj = obj.replace('/','_')
+    obj = obj.replace('/', '_')
     obj = obj.replace(' ', '_')
 
-    
-    # Loop through the images, test if they are good and then grab stats
-    if len(file_list) != 0:
-        for i in range(0, len(file_list)):
+    # Determine which images are suitable
+    for i, im in enumerate(file_list):
+        try:
+            NSTARS.run(im, show_progress=False)
+            PSF.run(im, show_progress=False)
+            n_stars.append(len(get_stars.sources[i]))
+            good_ims.append(im)
+        except Exception as e:
+            print(f'Discarding image {im}...')
+            print(f'Reason: {e}')
+            os.rename(im, im.replace('.fits', '.bad'))
+
+    # Background estimation
+    sigma_clip = SigmaClip(sigma=3.0)
+    if len(good_ims) != 0:
+        for im in good_ims:
+            img = Image(im)
+            data = img.data
+            hdr = img.header
+
+            # Exposure time for this image
+            exp = float(hdr['EXPTIME'])
+
+            if not np.isfinite(exp) or exp <= 0:
+                raise ValueError(f'Invalid exposure time for {im}.')
+
+            exposure_times.append(exp)
+
+            # Retrieve Julian date
             try:
-                NSTARS.run(file_list[i], show_progress=False)
-                PSF.run(file_list[i], show_progress=False)
-                n_stars += [len(get_stars.sources[i])]
-                good_ims += [file_list[i]]
-            except:
-                print('Discarding image {:}...'.format(file_list[i]))
-                os.rename(file_list[i], file_list[i].replace('.fits', '.bad'))
-    
-        # Next we do the background estimation!
-    
-        # Set our sigma clipper to +/- 3 st. devs
-        sigma_clip = SigmaClip(sigma=3.0)
+                jd.append(float(hdr['JD']))
+            except KeyError:
+                jd.append(Time(hdr['DATE-OBS'], format='isot', scale='utc').jd)
 
-        if len(good_ims) != 0:
-            for im in good_ims:
-                img = Image(im)
-                data = img.data
-                hdr = img.header
-                exp = float(hdr['EXPTIME'])
-                
-                try:
-                    jd += [float(hdr['JD'])]
-                except:
-                    jd += [Time(hdr['DATE-OBS'], format='isot', scale='utc').jd]
-                    
-                airmass += [float(hdr['AIRMASS'])]
-                sex_bkg = Background2D(data, (64, 64), filter_size=(9, 9), sigma_clip=sigma_clip, bkg_estimator=SExtractorBackground(), exclude_percentile = 25.0)   
-                bkg += [sex_bkg.background_median/exp]
-        
-            # If more than 5 images, take just 5. If less, use all.
-            if len(good_ims) >= 5 and len(fwhm_data.fwhm) != 0:        
-                for i in np.argsort(fwhm_data.fwhm)[:5]:
-                    best_ims += [good_ims[i]]
-                    best_bkgs += [bkg[i]*exp]
-            else: 
-                best_ims = good_ims
-                best_bkgs = np.array(bkg)*exp
-        
-        # Safety, in case FWHM estimation fails.
-            if len(fwhm_data.fwhm) != len(good_ims):
-                fwhm_data.fwhm = [np.nan]*len(good_ims)
+            airmass.append(float(hdr['AIRMASS']))
 
-            med_fwhm = np.median(fwhm_data.fwhm)
-            med_bkg = np.median(best_bkgs)
+            # Estimate background
+            sex_bkg = Background2D(data, (64, 64), filter_size=(9, 9), sigma_clip=sigma_clip,
+                                   bkg_estimator=SExtractorBackground(), exclude_percentile=25.0)
 
+            # Store background in ADU/s
+            bkg.append(sex_bkg.background_median / exp)
+
+        # Select best images
+        fwhm_values = np.asarray(fwhm_data.fwhm, dtype=float)
+
+        # Check FWHM measurements
+        if len(fwhm_values) != len(good_ims):
+            print('Warning: FWHM measurements do not match the number of accepted images.')
+
+            fwhm_values = np.full(len(good_ims), np.nan)
+
+        # Identify valid FWHM measurements
+        valid_fwhm = np.where(np.isfinite(fwhm_values) & (fwhm_values > 0))[0]
+
+        if len(valid_fwhm) >= 5:
+            # Select five images with the smallest FWHM
+            best_indices = valid_fwhm[np.argsort(fwhm_values[valid_fwhm])[:5]]
+
+        elif len(valid_fwhm) > 0:
+            # Use all available images if fewer than five
+            best_indices = valid_fwhm
         else:
-            fwhm_data.fwhm = []
-            n_stars = []
-        
-        # Create dataframe and write to .CSV
-        summary_df = pd.DataFrame({'File': good_ims,'JD': jd, 'N_stars': n_stars, 'FWHM [pix]': fwhm_data.fwhm, 'Bkg [adu/s]': bkg, 'Airmass': airmass})
-        summary_df = summary_df.round(3)
-        summary_df.to_csv(os.path.join(os.path.join(target_dir, 'Nightly_Summaries'), 'Summary_H50_{:}_{:}.csv'.format(obj, date)))
-                      
+            # Fall back to all accepted images
+            print('Warning: No valid FWHM measurements. Using all accepted images.')
+            best_indices = np.arange(len(good_ims))
+
+        best_ims = [good_ims[i] for i in best_indices]
+
+        all_bkgs = (np.asarray(bkg) * np.asarray(exposure_times))
+        best_bkgs = all_bkgs[best_indices]
+
+        # Calculate median FWHM and background
+        med_fwhm = np.median(fwhm_values[best_indices])
+        med_bkg = np.median(best_bkgs)
+
+    else:
+        fwhm_values = np.array([])
+        n_stars = []
+
+    # --------------------------------------------------
+    # Create nightly summary CSV
+    # --------------------------------------------------
+
+    summary_df = pd.DataFrame({
+        'File': good_ims,
+        'JD': jd,
+        'N_stars': n_stars,
+        'FWHM [pix]': fwhm_values,
+        'Bkg [adu/s]': bkg,
+        'Airmass': airmass
+    })
+
+    summary_df = summary_df.round(3)
+    summary_df.to_csv(os.path.join(summary_dir, f'Summary_H50_{obj}_{date}.csv'), index=False)
+
     return best_ims, med_fwhm, med_bkg
 
-def run_sex(stack_image, ap_size, output_path):
+def run_sex(stack_image, fwhm, output_path):
     """
-    A function to run SExtractor on stacked image and calibrate to GAIA DR2 synthetic phot.
+    Run SExtractor on the stacked image and calibrate
+    the resulting photometry to Gaia DR3.
 
-    params:
-    stack_image - Path to the stacked image
-    ap_size - The size of the aperture to use (maybe make this the median FWHM)?
-    output_path - Put into the nightly summary folder
+    Parameters
+    ----------
+    stack_image : str
+        Path to the stacked image.
+    fwhm : float
+        Median FWHM of the images contributing to the stack.
+    output_path : str
+        Output directory for the catalogue and photometry.
     """
     cwd = '/home/obs/UTGO_Pipeline/'
-    config_path = os.path.join(os.path.join(cwd, 'Photometry'), 'config')
+    config_path = os.path.join(cwd, 'Photometry', 'config')
     sex_path = os.path.join(config_path, 'default.sex')
     param_path = os.path.join(config_path, 'default_Taz50.param')
+
     cat_name = os.path.basename(stack_image).replace('.fits', '.cat')
     cat_path = os.path.join(output_path, cat_name)
+
     fltr = fits.getval(stack_image, 'FILTER')
-    command = '/home/obs/astromatic/bin/sex ' + stack_image + ' -c '+ sex_path + ' -PARAMETERS_NAME ' + param_path + ' -PHOT_APERTURES ' + str(ap_size) + ' -CATALOG_NAME ' + cat_path
-    process = sub.Popen([command], shell=True)
-    process.wait()
-                
-    # Calibrate to GAIA
+
+    # Calculate aperture radii
+    small_radius = SCIENCE_APERTURE_SCALE * fwhm
+    large_radius = REFERENCE_APERTURE_RADIUS
+
+    # SExtractor expects aperture diameters
+    apertures = f'{2 * small_radius},{2 * large_radius}'
+
+    print(f'Science aperture radius: {small_radius:.2f} pixels')
+    print(f'Reference aperture radius: {large_radius:.2f} pixels')
+
+    command = ['/home/obs/astromatic/bin/sex', stack_image,
+               '-c', sex_path,
+               '-PARAMETERS_NAME', param_path,
+               '-PHOT_APERTURES', apertures,
+               '-CATALOG_NAME', cat_path]
+
+    process = sub.run(command, capture_output=True, text=True)
+
+    if process.returncode != 0:
+        raise RuntimeError(f'SExtractor failed:\n{process.stderr}')
+
+    # Read catalogue containing both aperture measurements
     df = read_sex(cat_path, stack_image)
+
+    # Calibrate to Gaia, including aperture correction
     final_df = calibrate_phot(stack_image, df, fltr, output_path, True)
+
+    if final_df is None:
+        raise RuntimeError('Photometric calibration failed.')
+
     final_df = final_df.round(4)
-                              
-    #Save file 
-    file_name = str(os.path.basename(stack_image).replace('.fits','')+'_phot.csv')
+
+    # Save calibrated catalogue
+    file_name = os.path.basename(stack_image).replace('.fits', '_phot.csv')
+
     final_df.to_csv(os.path.join(output_path, file_name))
+
+    # Record the science aperture radius
+    fits.setval(stack_image, keyword='APER_RAD', value=float(small_radius))
+    
+    return final_df
+
 
 if __name__ == '__main__':
     
