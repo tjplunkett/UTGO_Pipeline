@@ -1,139 +1,246 @@
+
 """
 pseudosex.py
 
 Author: Thomas Plunkett
 
-Purpose: 
+Purpose:
+    Performs aperture photometry on a series of images using
+    either SExtractor or Prose.
 
-Performs aperture photometry on a series of images using either SExtractor or Prose. 
-This package uses the PhotUtils aperture photometry package by default. 
+    Both extraction methods produce:
+        MAG_APER_SMALL
+        MAG_APER_LARGE
+        MAGERR_APER_SMALL
+        MAGERR_APER_LARGE
 
-SourceExtractor will still be superior, but the PhotUtils does not require linux! 
-Can be used on Windows.
-
+    The large aperture is used for zeropoint calibration,
+    while the small aperture is used for science photometry.
 """
 # Import necessary packages
-from prose import Image, Sequence, blocks, FitsManager, Observation
+from prose import Sequence, blocks, FitsManager
 from calibrate_phot import *
 import matplotlib.pyplot as plt
 import pandas as pd
 import numpy as np
 import argparse
 import os
+import subprocess as sub
 from astropy.wcs.utils import pixel_to_skycoord
 from astropy.io import fits
-import subprocess as sub
 
-# Set up the parser 
-parser = argparse.ArgumentParser(description='Perform source extraction on images within specified directories and output a catalog')
-parser.add_argument('path', help='The path to folder containing .fits files.')
-parser.add_argument('depth', type=int, help='How many sub folders to search, i.e if 0 will only access given directory.')
-parser.add_argument('ap_size', type=float, help='The size of the desired aperture for photometry? (use 5 if matching SExtractor)')
+# --------------------------------------------------
+# Command-line arguments
+# --------------------------------------------------
+parser = argparse.ArgumentParser(description='Perform source extraction on images within specified directories.')
+parser.add_argument('path', help='Path to folder containing FITS files.')
+parser.add_argument('depth', type=int, help='How many subfolders to search.')
+parser.add_argument('ap_size', type=float, help='Science aperture radius in pixels.')
 parser.add_argument('sex', type=str, help='Use SExtractor instead? (y/n)')
-parser.add_argument('plot', type=str, help = 'Make diagnostic plots? (y/n)')
+parser.add_argument('plot', type=str, help='Make diagnostic plots? (y/n)')
 args = parser.parse_args()
 
-# Check if the given directory exists
+# --------------------------------------------------
+# Aperture configuration
+# --------------------------------------------------
+SCIENCE_APERTURE_RADIUS = float(args.ap_size)
+LARGE_APERTURE_RADIUS = float(REFERENCE_APERTURE_RADIUS)
+
+if SCIENCE_APERTURE_RADIUS <= 0:
+    raise ValueError('Science aperture radius must be positive.')
+
+if LARGE_APERTURE_RADIUS <= 0:
+    raise ValueError('Reference aperture radius must be positive.')
+
+# Apertures must be supplied in this order:
+# 1. Small science aperture
+# 2. Large reference aperture
+
+APERTURES = [SCIENCE_APERTURE_RADIUS, LARGE_APERTURE_RADIUS]
+
+# --------------------------------------------------
+# Directory configuration
+# --------------------------------------------------
 target_dir = os.path.abspath(args.path)
+
 if not os.path.isdir(target_dir):
     print("This directory doesn't exist!")
     raise SystemExit(1)
 
-# Get some paths
 code_path = os.path.abspath('/home/obs/UTGO_Pipeline/Photometry')
 config_path = os.path.join(code_path, 'config')
 sex_path = os.path.join(config_path, 'default.sex')
 param_path = os.path.join(config_path, 'default_Taz50.param')
-
-#Make an output folder
 output_path = os.path.join(target_dir, 'Phot_Outputs')
-if not os.path.isdir(output_path):
-    os.mkdir(output_path)
+os.makedirs(output_path, exist_ok=True)
 
-if args.plot == 'y' or args.plot == 'Y':
-    plot = True
-else:
-    plot = False
-    
-# Begin the action!
+plot = args.plot.lower() == 'y'
+use_sextractor = args.sex.lower() == 'y'
+
+# --------------------------------------------------
+# Initialise Prose
+# --------------------------------------------------
 fm = FitsManager(target_dir, depth=args.depth)
 print(fm)
 image_list = fm.to_pandas('select path from files')['path'].to_numpy()
 
-# Define the detection and PSF build
+# --------------------------------------------------
+# Define detection and PSF construction
+# --------------------------------------------------
 detection = Sequence([
-    blocks.detection.PointSourceDetection(),
-    blocks.Cutouts(),                   # making stars cutouts
-    blocks.MedianPSF(),                 # building PSF
-    blocks.psf.Moffat2D(),              # modeling PSF
+    blocks.detection.PointSourceDetection(threshold = 5),
+    blocks.Cutouts(),
+    blocks.MedianPSF(),
+    blocks.psf.Moffat2D(),
 ])
 
-data = blocks.Get("fluxes", "errors", "exposure", "airmass", 'sky', 'stars_coords', 'skycoord', 'wcs', 'filter')
+data = blocks.Get(
+    'fluxes',
+    'errors',
+    'exposure',
+    'airmass',
+    'annulus_sky',
+    'stars_coords',
+    'skycoord',
+    'wcs',
+    'filter'
+)
 
-# Define the photometry steps
+# --------------------------------------------------
+# Define photometry sequence
+# --------------------------------------------------
 photometry = Sequence([
-    *detection[0:-1],        # apply the same detection process to all images
-    blocks.detection.LimitStars(min=5),   # discard images not featuring enough stars
-    blocks.BalletCentroid(),  
-    blocks.PhotutilsAperturePhotometry(apertures = [args.ap_size], scale=False), # aperture photometry
+    *detection[0:-1],
+    blocks.detection.LimitStars(min=5),
+    blocks.COM(),
+    blocks.PhotutilsAperturePhotometry(apertures=APERTURES, r_in=12.5, r_out=20.0, scale=False),
     blocks.Peaks(),
-
-    # Retrieving data from images in a conveniant way
     data,
 ])
 
-# Loop through all images within the folder and perform source extraction, then try calibrate to GAIA DR2
-for j in range(0, len(image_list)):
+# --------------------------------------------------
+# Process images
+# --------------------------------------------------
+for j, im in enumerate(image_list):
     try:
-        if args.sex == 'y' or args.sex == 'Y':  
-            try:
-                # Try running source extractor
-                cat_name = os.path.basename(image_list[j]).replace('.fits', '.cat')
-                cat_path = os.path.join(output_path, cat_name)
-                fltr = fits.getval(image_list[j], 'FILTER')
-                command = 'sex ' + image_list[j] + ' -c '+ sex_path + ' -PARAMETERS_NAME ' + param_path\
-                + ' -PHOT_APERTURES ' + str(2*float(args.ap_size)) + ' -CATALOG_NAME ' + cat_path
-                process = sub.Popen([command], shell=True)
-                process.wait()
-                
-                # Calibrate to GAIA
-                df = read_sex(cat_path, image_list[j])
-                final_df = calibrate_phot(image_list[j], df, fltr, output_path, plot)
-                fits.setval(image_list[j], keyword='APER_RAD', value=float(args.ap_size))
-                
-            except:
-                print('SExtractor has failed! Check your installation or use [sex] = n for default photomotry.')
-        
-        # Otherwise we want to use the default Prose photometry
-        else:    
-            photometry.run(image_list[j])
-            sky = np.array(data.sky[j])
-            fluxes, fluxes_er = np.array(data.fluxes[j]), np.array(data.errors[j])
-            airmass = np.array(data.airmass[j])
-            if airmass == None:
-                airmass = 0
-            mag, mag_er = -2.5*np.log10(fluxes), (2.5/np.log(10))*(fluxes_er/fluxes)
-            pos = np.array(data.stars_coords[j])
+        print(f'\nProcessing image: {os.path.basename(im)}')
+        # --------------------------------------------------
+        # SExtractor photometry
+        # --------------------------------------------------
+        if use_sextractor:
+            cat_name = os.path.basename(im).replace('.fits', '.cat')
+            cat_path = os.path.join(output_path, cat_name)
+            fltr = fits.getval(im, 'FILTER')
+
+            # SExtractor requires aperture diameters,
+            # rather than aperture radii.
+            sex_apertures = ','.join([
+                str(2.0 * SCIENCE_APERTURE_RADIUS),
+                str(2.0 * LARGE_APERTURE_RADIUS)
+            ])
+
+            command = ['sex',im,
+                       '-c', sex_path,
+                       '-PARAMETERS_NAME', param_path,
+                       '-PHOT_APERTURES', sex_apertures,
+                       '-CATALOG_NAME', cat_path]
+
+            # Run SExtractor and check for errors.
+            sub.run(command, check=True)
+
+            # Read both aperture measurements.
+            df = read_sex(cat_path, im)
+
+        # --------------------------------------------------
+        # Prose / Photutils photometry
+        # --------------------------------------------------
+        else:
+            photometry.run(im)
+
+            # Retrieve image measurements.
+            sky = np.asarray(data.annulus_sky[j])
+            fluxes = np.asarray(data.fluxes[j], dtype=float)
+            fluxes_er = np.asarray(data.errors[j], dtype=float)
+            airmass = data.airmass[j]
+
+            if airmass is None:
+                airmass = 0.0
+
+            pos = np.asarray(data.stars_coords[j])
             WCS = data.wcs[j]
-            radec = np.array(data.skycoord[j])
             fltr = str(data.filter[j][0])
-            length = len(fluxes[0])
 
-  
-            # Calculate the sky coordinates using WCS
-            eq_coords = pixel_to_skycoord(pos[:,0], pos[:,1], WCS)
+            # Expected array shape:
+            # (number of apertures, number of stars)
 
-            d = {'RA': eq_coords.ra, 'DEC': eq_coords.dec, 'MAG_APER': mag[0], 'MAGERR_APER':mag_er[0], 'BACKGROUND': [sky]*length, 'X_IMAGE': pos[:,0], 'Y_IMAGE': pos[:,1], 'AIRMASS':[airmass]*length}
+            if fluxes.ndim != 2 or fluxes.shape[0] != 2:
+                raise ValueError(f'Expected two aperture flux arrays, got {fluxes.shape}.')
 
-            # Calibrate to GAIA
+            if fluxes_er.shape != fluxes.shape:
+                raise ValueError('Flux and uncertainty arrays have different shapes.')
+
+            # Extract small and large aperture fluxes.
+            flux_small = fluxes[0]
+            flux_large = fluxes[1]
+            flux_small_err = fluxes_er[0]
+            flux_large_err = fluxes_er[1]
+
+            # Convert fluxes into instrumental magnitudes.
+            with np.errstate(divide='ignore', invalid='ignore'):
+                mag_small = -2.5 * np.log10(flux_small)
+                mag_large = -2.5 * np.log10(flux_large)
+                mag_small_err = (2.5 / np.log(10)) * (flux_small_err / flux_small)
+                mag_large_err = (2.5 / np.log(10)) * (flux_large_err / flux_large)
+
+            # Calculate sky coordinates using WCS.
+            eq_coords = pixel_to_skycoord(pos[:, 0], pos[:, 1], WCS)
+            length = len(flux_small)
+
+            if len(pos) != length:
+                raise ValueError('Number of source positions does not match photometry.')
+
+            # Construct catalogue containing both apertures.
+            d = {
+                'RA': eq_coords.ra.deg,
+                'DEC': eq_coords.dec.deg,
+                'MAG_APER_SMALL': mag_small,
+                'MAG_APER_LARGE': mag_large,
+                'MAGERR_APER_SMALL': mag_small_err,
+                'MAGERR_APER_LARGE': mag_large_err,
+                'MAG_APER': mag_small,
+                'MAGERR_APER': mag_small_err,
+                'BACKGROUND': np.full(length, sky),
+                'X_IMAGE': pos[:, 0],
+                'Y_IMAGE': pos[:, 1],
+                'AIRMASS': np.full(length, airmass)
+            }
+
             df = pd.DataFrame(d)
-            final_df = calibrate_phot(image_list[j], df, fltr, output_path, plot)
 
-        #Save file 
-        file_name = str(os.path.basename(image_list[j]).replace('.fits','')+'_phot.csv')
-        final_df.to_csv(os.path.join(output_path, file_name))
-        
-    except:
-        print('Unable to perform source extraction on {:}... Moving on!'.format(image_list[j]))
+        # --------------------------------------------------
+        # Photometric calibration
+        # --------------------------------------------------
+        final_df = calibrate_phot(im, df, fltr, output_path, plot)
 
-print('Source extraction completed! Zeropoints have been written to images.')
+        if final_df is None:
+            raise RuntimeError('Photometric calibration failed.')
+
+        # Record aperture configuration in FITS header.
+        fits.setval(im, keyword='APER_RAD', value=float(SCIENCE_APERTURE_RADIUS))
+        fits.setval(im, keyword='ZP_APRAD', value=float(LARGE_APERTURE_RADIUS))
+
+        # --------------------------------------------------
+        # Save calibrated catalogue
+        # --------------------------------------------------
+        file_name = (os.path.basename(im).replace('.fits', '_phot.csv'))
+        output_file = os.path.join(output_path, file_name)
+        final_df.to_csv(output_file, index=False)
+        print(f'Successfully processed: {os.path.basename(im)}')
+
+    except Exception as e:
+        print(f'Unable to process {os.path.basename(im)}: {e}')
+        continue
+
+print('\nSource extraction completed!')
+print('Zeropoints have been written to images.')
+

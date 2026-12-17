@@ -171,7 +171,6 @@ def make_stack(target_dir, best_df, best_im, n_ims):
 
     return out_path
 
-
 def get_date(im):
     """
     Get the date of an image from its header
@@ -432,107 +431,196 @@ def calculate_metric(dia_dir, diff_ims):
 
     return abs_fname
             
-def source_extract(ref_im, target_dir, sex = True):
+
+def source_extract(ref_im, target_dir, sex=True):
     """
-    Get a catalog of sources and find zeropoint, either using PhotUtils or SExtractor
-    
-    params: 
-    
-    ref_im - The path to the reference image
-    target_dir - Path to output the catalog
-    sex - Do you want to use Sextractor? 
+    Obtain a source catalogue and photometric zeropoint using either
+    SExtractor or Photutils.
+
+    Both methods produce dual-aperture photometry:
+        MAG_APER_SMALL
+        MAG_APER_LARGE
+        MAGERR_APER_SMALL
+        MAGERR_APER_LARGE
+
+    The small aperture is used for science photometry.
+    The large aperture is used for zeropoint calibration.
+
+    SExtractor is attempted first when sex=True. If it fails,
+    Photutils is used automatically.
+
+    Parameters:
+        ref_im: Path to reference image.
+        target_dir: Directory for output catalogues.
+        sex: Whether to attempt SExtractor.
+
+    Returns:
+        ap: Science aperture radius in pixels.
     """
-    data = blocks.Get("fluxes", "errors", "exposure", "airmass", 'sky', 'stars_coords', 'wcs', 'filter')
-        
-    phot = Sequence([
-        blocks.detection.PointSourceDetection(threshold = 3, min_area = 4),
-        blocks.Cutouts(clean = True),                   # making stars cutouts
-        blocks.MedianPSF(),                 # building PSF
-        blocks.psf.Moffat2D(),              # modeling PSF
-        blocks.COM(),  
-        blocks.PhotutilsAperturePhotometry(apertures = np.array([1.5]), r_in = 2, r_out = 5, scale=True), # aperture photometry
-        data,
+    # Load reference image and determine FWHM
+    ref = Image(ref_im)
+
+    detection = Sequence([
+        blocks.detection.PointSourceDetection(threshold=5, min_area=4),
+        blocks.Cutouts(clean=True),
+        blocks.MedianPSF(),
+        blocks.psf.Moffat2D(),
+    ])
+
+    detection.run(ref)
+    fwhm = float(ref.fwhm)
+
+    if not np.isfinite(fwhm) or fwhm <= 0:
+        raise ValueError('Unable to determine a valid FWHM.')
+
+    fits.setval(ref_im, keyword='FWHM', value=fwhm)
+
+    # Define aperture radii
+    ap = SCIENCE_APERTURE_SCALE * fwhm
+    small_diam = 2.0 * ap
+    large_diam = 2.0 * REFERENCE_APERTURE_RADIUS
+
+    if ap <= 0 or REFERENCE_APERTURE_RADIUS <= 0:
+        raise ValueError('Invalid aperture radius.')
+
+    fltr = str(fits.getval(ref_im, 'FILTER'))
+
+    # Photutils fallback function
+    def photutils_extract():
+        print('Performing dual-aperture Photutils extraction...')
+        data = blocks.Get(
+            'fluxes',
+            'errors',
+            'airmass',
+            'annulus_sky',
+            'stars_coords',
+            'wcs',
+            'filter'
+        )
+
+        photometry = Sequence([
+            *detection[0:-1],
+            blocks.detection.LimitStars(min=5),
+            blocks.COM(),
+            blocks.PhotutilsAperturePhotometry(apertures=np.array([ap, REFERENCE_APERTURE_RADIUS]), scale=False),
+            data,
         ])
 
-    # Perform the source extraction
-    ref = Image(ref_im)
-    phot.run(ref)
-    fits.setval(ref_im, keyword = 'FWHM', value = float(ref.fwhm))
-    ap = 1.5*float(ref.fwhm)
-    fltr = str(data.filter[0][0])
-    
+        photometry.run(ref)
+
+        # Retrieve measurements
+        fluxes = np.asarray(data.fluxes[0], dtype=float)
+        fluxes_er = np.asarray(data.errors[0], dtype=float)
+
+        if fluxes.ndim != 2 or fluxes.shape[0] != 2:
+            raise ValueError(f'Expected two aperture flux arrays, got {fluxes.shape}.')
+
+        if fluxes_er.shape != fluxes.shape:
+            raise ValueError('Flux and uncertainty arrays have different shapes.')
+
+        # Extract small and large aperture measurements
+        flux_small = fluxes[0]
+        flux_large = fluxes[1]
+        flux_small_err = fluxes_er[0]
+        flux_large_err = fluxes_er[1]
+
+        # Convert to instrumental magnitudes
+        with np.errstate(divide='ignore', invalid='ignore'):
+            mag_small = -2.5 * np.log10(flux_small)
+            mag_large = -2.5 * np.log10(flux_large)
+            mag_small_err = (2.5 / np.log(10)) * (flux_small_err / flux_small)
+            mag_large_err = (2.5 / np.log(10)) * (flux_large_err / flux_large)
+
+        # Retrieve positions and WCS
+        pos = np.asarray(data.stars_coords[0])
+        WCS = data.wcs[0]
+
+        if len(pos) != len(flux_small):
+            raise ValueError('Number of source positions does not match photometry.')
+
+        eq_coords = pixel_to_skycoord(pos[:, 0],pos[:, 1], WCS)
+
+        # Retrieve background and airmass
+        sky = np.asarray(data.annulus_sky[0])
+
+        if sky.size == 1:
+            background = np.full(len(pos), float(sky.ravel()[0]))
+        elif sky.size == len(pos):
+            background = sky.ravel()
+        else:
+            raise ValueError('Unexpected background array dimensions.')
+
+        airmass = data.airmass[0]
+        if airmass is None:
+            airmass = 0.0
+
+        # Construct catalogue
+        d = {
+            'RA': eq_coords.ra.deg,
+            'DEC': eq_coords.dec.deg,
+            'MAG_APER_SMALL': mag_small,
+            'MAG_APER_LARGE': mag_large,
+            'MAGERR_APER_SMALL': mag_small_err,
+            'MAGERR_APER_LARGE': mag_large_err,
+            'MAG_APER': mag_small,
+            'MAGERR_APER': mag_small_err,
+            'BACKGROUND': background,
+            'X_IMAGE': pos[:, 0],
+            'Y_IMAGE': pos[:, 1],
+            'AIRMASS': np.full(len(pos), airmass)
+        }
+
+        return pd.DataFrame(d)
+
+    # --------------------------------------------------
+    # Attempt SExtractor first
+    # --------------------------------------------------
     if sex:
         try:
-        # Try running source extractor
+            print('Attempting SExtractor extraction...')
             cat_name = os.path.basename(ref_im).replace('.fits', '.cat')
             cat_path = os.path.join(target_dir, cat_name)
-            fltr = fits.getval(ref_im, 'FILTER')
-            command = 'sex ' + ref_im + ' -c '+ sex_path + ' -PARAMETERS_NAME ' + param_path\
-            + ' -PHOT_APERTURES ' + str(2.0*ap) + ' -CATALOG_NAME ' + cat_path
 
-            process = sub.Popen([command], shell=True)
-            process.wait()
+            command = ['sex', ref_im,
+                       '-c', sex_path,
+                       '-PARAMETERS_NAME', param_path,
+                       '-PHOT_APERTURES', f'{small_diam},{large_diam}',
+                       '-CATALOG_NAME', cat_path]
 
-            # Calibrate to GAIA
+            sub.run(command, check=True)
             df = read_sex(cat_path, ref_im)
-            try:
-                final_df = calibrate_phot(ref_im, df, fltr, target_dir, True)
-                final_df.to_csv(ref_im.replace('.fits', '_phot.csv'))
-                fits.setval(ref_im, keyword='APER_RAD', value=ap)
-            except:
-                print('Unable to calibrate photometry... Moving on!\n')
-            
-        except:
-            raise
-            print('SExtractor has failed! Defaulting to PhotUtils...')
-
-            # Make a dataframe for the source catolog
-            sky = np.array(data.sky[0])
-            fluxes, fluxes_er = np.array(data.fluxes[0]), np.array(data.errors[0])
-            airmass = np.array(data.airmass[0])
-            if airmass == None:
-                airmass = 0
-            mag, mag_er = -2.5*np.log10(fluxes), (2.5/np.log(10))*(fluxes_er/fluxes)
-            pos = np.array(data.stars_coords[0])
-            WCS = data.wcs[0]
-            fltr = str(data.filter[0][0])
-            eq_coords = pixel_to_skycoord(pos[:,0], pos[:,1], WCS)
-            length = len(fluxes[0])
-            d = {'RA': eq_coords.ra, 'DEC': eq_coords.dec, 'MAG_APER': mag[0], 'MAGERR_APER':mag_er[0],\
-                 'BACKGROUND': [sky]*length, 'X_IMAGE': pos[:,0], 'Y_IMAGE': pos[:,1], 'AIRMASS':[airmass]*length}
-
-            # Calibrate to GAIA
-            df = pd.DataFrame(d)
-            try:
-                final_df = calibrate_phot(ref_im, df, fltr, target_dir, True)
-                final_df.to_csv(ref_im.replace('.fits', '_phot.csv'))
-            except:
-                print('Unable to calibrate photometry... Moving on!\n')
-
+            print('SExtractor extraction successful.')
+        except Exception as e:
+            print(
+                f'SExtractor failed: {e}\n'
+                'Defaulting to Photutils extraction...'
+            )
+            df = photutils_extract()
     else:
-    # Make a dataframe for the source catolog
-        sky = np.array(data.sky[0])
-        fluxes, fluxes_er = np.array(data.fluxes[0]), np.array(data.errors[0])
-        airmass = np.array(data.airmass[0])
-        if airmass == None:
-            airmass = 0
-        mag, mag_er = -2.5*np.log10(fluxes), (2.5/np.log(10))*(fluxes_er/fluxes)
-        pos = np.array(data.stars_coords[0])
-        WCS = data.wcs[0]
-        fltr = str(data.filter[0][0])
-        eq_coords = pixel_to_skycoord(pos[:,0], pos[:,1], WCS)
-        length = len(fluxes[0])
-        d = {'RA': eq_coords.ra, 'DEC': eq_coords.dec, 'MAG_APER': mag[0], 'MAGERR_APER':mag_er[0],\
-             'BACKGROUND': [sky]*length, 'X_IMAGE': pos[:,0], 'Y_IMAGE': pos[:,1], 'AIRMASS':[airmass]*length}
+        print('SExtractor disabled. Using Photutils.')
+        df = photutils_extract()
 
-        # Calibrate to GAIA
-        df = pd.DataFrame(d)
-        try:
-            final_df = calibrate_phot(ref_im, df, fltr, target_dir, True)
-            final_df.to_csv(ref_im.replace('.fits', '_phot.csv'))
-        except:
-            print('Unable to calibrate photometry... Moving on!\n')
-            
+    # --------------------------------------------------
+    # Photometric calibration
+    # --------------------------------------------------
+    final_df = calibrate_phot(ref_im, df, fltr, target_dir, True)
+
+    if final_df is None:
+        raise RuntimeError('Photometric calibration failed for reference image.')
+
+    # Record aperture configuration in FITS header
+    fits.setval(ref_im, keyword='APER_RAD', value=float(ap))
+    fits.setval(ref_im, keyword='ZP_APRAD', value=float(REFERENCE_APERTURE_RADIUS))
+
+    # Save calibrated catalogue
+    output_file = ref_im.replace('.fits', '_phot.csv')
+    final_df.to_csv(output_file, index=False)
+
+    print('Photometric calibration successful.')
+    print(f'Science aperture radius: {ap:.2f} pixels')
+    print('Reference aperture radius: '
+          f'{REFERENCE_APERTURE_RADIUS:.2f} pixels')
+
     return ap
     
 def refine_pos(abs_img, x,y):
@@ -552,7 +640,6 @@ def refine_pos(abs_img, x,y):
     print('New centroid at: {:}'.format(pos_new))
     
     return pos_new
-     
 
 def target_photometry(target_dir, diff_ims, ref_im, abs_img, x,y, ap):
     """
@@ -579,20 +666,23 @@ def target_photometry(target_dir, diff_ims, ref_im, abs_img, x,y, ap):
     
     # Create aperture and annulus for bkg estimation
     aperture = CircularAperture(positions, r=ap)
-    annulus_aperture = CircularAnnulus(positions, r_in=int(2*ap), r_out=int(5*ap))
-    
+    annulus_aperture = CircularAnnulus(positions, r_in=12.5, r_out=20.0)
+
+    # Load in reference 
     ref_data = fits.getdata(ref_im).astype(float)                                                   
     ref_header = fits.getheader(ref_im)
     date_obs = fits.getval(ref_im, 'DATE-OBS')
     ref_exp = fits.getval(ref_im, 'EXPTIME') 
     
-    # Get the zeropoint
+    # Zeropoint and aperture correction
     try:
         Zp = float(ref_header['MAG_ZP'])
         Zp_er = float(ref_header['ZP_ER'])
+        ap_corr = float(ref_header['AP_CORR'])
     except:
         Zp = 0
         Zp_er = 0
+        ap_corr = 0.0 
     
     ref_table = aperture_photometry(ref_data, aperture)
     ref_bkg = ApertureStats(ref_data, annulus_aperture).median
@@ -646,7 +736,7 @@ def target_photometry(target_dir, diff_ims, ref_im, abs_img, x,y, ap):
 
         # Populate the rest of the table
         phot_table['Flux_Er'] = np.sqrt(flux_variance)
-        phot_table['Mag'] = np.round(Zp - 2.5*np.log10(phot_table['Flux']),3)
+        phot_table['Mag'] = np.round(Zp - 2.5*np.log10(phot_table['Flux'] - ap_corr),3)
         phot_table['Mag_Er'] = np.round(np.sqrt((Zp_er**2) + ((2.5/np.log(10))*(phot_table['Flux_Er']/phot_table['Flux']))**2),3)
         phot_table['JD'] = float(Time(date_obs, format='isot', scale='utc').jd)
         phot_table['FWHM'] = np.round(fwhm,3)

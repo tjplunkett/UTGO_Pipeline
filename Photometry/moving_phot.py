@@ -229,6 +229,7 @@ def track_sources_v2(sources_list, initial_position, max_distance=10.0):
 
     return tracked_positions
 
+
 def moving_photometry(target_dir, diff_ims, ref_im, x_coords, y_coords,
                       object_name, ap):
     """
@@ -241,17 +242,9 @@ def moving_photometry(target_dir, diff_ims, ref_im, x_coords, y_coords,
     Uncertainty:
         Includes science and reference photon noise and read noise.
         Ignores correlations introduced by image convolution.
-
-    params:
-    diff_ims - List of paths to difference images
-    ref_im - Path to the reference image
-    x_coords, y_coords - Target pixel coordinates
-    object_name - Name of the target
-    ap - Aperture radius
-
-    return:
-    DataFrame containing the photometry results
+        Does not propagate aperture correction uncertainty.
     """
+
     master_df = pd.DataFrame()
 
     # Detector properties
@@ -263,19 +256,21 @@ def moving_photometry(target_dir, diff_ims, ref_im, x_coords, y_coords,
     ref_wcs = WCS(ref_header)
     ref_exp = fits.getval(ref_im, 'EXPTIME')
 
-    # Zeropoint and astrometric errors
+    # Zeropoint, aperture correction and astrometric errors
     try:
         Zp = float(ref_header['MAG_ZP'])
         Zp_er = float(ref_header['ZP_ER'])
         ra_er = float(ref_header['RA_ER'])
         dec_er = float(ref_header['DEC_ER'])
+        ap_corr = float(ref_header['AP_CORR'])
     except:
         Zp = 0
         Zp_er = 0
         ra_er = 1.0
         dec_er = 1.0
+        ap_corr = 0.0
 
-    # Load reference image 
+    # Load reference image
     ref_data = fits.getdata(ref_im).astype(float)
 
     # Iterate through difference images
@@ -291,7 +286,7 @@ def moving_photometry(target_dir, diff_ims, ref_im, x_coords, y_coords,
 
             # Define apertures
             aperture = CircularAperture(positions, r=ap)
-            annulus_aperture = CircularAnnulus(positions,r_in=int(ap * 2.0), r_out=int(ap * 5.0))
+            annulus_aperture = CircularAnnulus(positions, r_in=12.5, r_out=20.0)
 
             # Load OIS kernel
             kernel = fits.getdata(str(diff).replace('_diff.fits', '_kernel.fits'))
@@ -303,6 +298,7 @@ def moving_photometry(target_dir, diff_ims, ref_im, x_coords, y_coords,
             # Diagnostic information
             date_obs = fits.getval(diff, 'DATE-OBS')
             exp = fits.getval(diff, 'EXPTIME')
+
             try:
                 fwhm = fits.getval(diff, 'FWHM')
             except:
@@ -314,10 +310,11 @@ def moving_photometry(target_dir, diff_ims, ref_im, x_coords, y_coords,
 
             # Perform aperture photometry on difference image
             phot_table = aperture_photometry(data, aperture)
-            phot_table['Diff. Flux'] = phot_table['aperture_sum']  - diff_bkg * aperture.area
+
+            phot_table['Diff. Flux'] = (phot_table['aperture_sum'] - diff_bkg * aperture.area)
 
             # Background-subtracted difference flux
-            phot_table['Flux'] = (phot_table['Diff. Flux']) / scale_factor
+            phot_table['Flux'] = (phot_table['Diff. Flux'] / scale_factor)
 
             # -----------------------------------------
             # Uncertainty calculation
@@ -330,11 +327,11 @@ def moving_photometry(target_dir, diff_ims, ref_im, x_coords, y_coords,
             # Estimate reference background locally
             ref_bkg = ApertureStats(ref_data, annulus_aperture).median
 
-            # Source photon noise (approximation)
-            source_variance = (np.maximum(phot_table['Diff. Flux'] - diff_bkg*n_pix, 0) / (gain * scale_factor**2))
+            # Source photon noise
+            source_variance = (np.maximum(phot_table['Diff. Flux'] - diff_bkg * n_pix, 0) / (gain * scale_factor**2))
 
             # Science + convolved reference sky noise
-            bkg_variance = (science_bkg + ref_bkg * kernel_sq_sum) * n_pix / (gain * scale_factor**2)
+            bkg_variance = ((science_bkg + ref_bkg * kernel_sq_sum) * n_pix / (gain * scale_factor**2))
 
             # Science + convolved reference read noise
             read_variance = (n_pix * (read_noise / gain)**2 * (1 + kernel_sq_sum) / scale_factor**2)
@@ -345,20 +342,20 @@ def moving_photometry(target_dir, diff_ims, ref_im, x_coords, y_coords,
             # -----------------------------------------
             # Magnitude calculation
             # -----------------------------------------
-            phot_table['Mag'] = (Zp - 2.5 * np.log10(phot_table['Flux']))
+            phot_table['Mag'] = (Zp - 2.5 * np.log10(phot_table['Flux']) - ap_corr)
             phot_table['Mag_Er'] = np.sqrt(Zp_er**2 + ((2.5 / np.log(10)) * (phot_table['Flux_Er'] / phot_table['Flux']))**2)
 
             # -----------------------------------------
             # Additional information
             # -----------------------------------------
-            snr = phot_table['Flux']/phot_table['Flux_Er']
-            centroid_er = fwhm/(2.355*snr)
+            snr = phot_table['Flux'] / phot_table['Flux_Er']
+            centroid_er = fwhm / (2.355 * snr)
 
-            phot_table['JD'] = float(Time(date_obs, format='isot', scale='utc').jd)
+            phot_table['JD'] = float(Time(date_obs,format='isot',scale='utc').jd)
             phot_table['RA'] = ra_deg
-            phot_table['RA_Er'] = np.sqrt(ra_er**2 + centroid_er**2) / 3600
+            phot_table['RA_Er'] = (np.sqrt(ra_er**2 + centroid_er**2) / 3600)
             phot_table['DEC'] = dec_deg
-            phot_table['DEC_Er'] = np.sqrt(dec_er**2 + centroid_er**2) / 3600
+            phot_table['DEC_Er'] = (np.sqrt(dec_er**2 + centroid_er**2) / 3600)
             phot_table['SNR'] = snr
             phot_table['ExpRatio'] = float(exp) / float(ref_exp)
             phot_table['SclFac'] = scale_factor
@@ -368,10 +365,10 @@ def moving_photometry(target_dir, diff_ims, ref_im, x_coords, y_coords,
 
     # Sort and save results
     master_df = master_df.sort_values('JD')
-    master_df.to_csv(os.path.join(target_dir, str(object_name + '_Ap' + str(np.round(ap, 1)) + '_phot.csv')))
+    master_df.to_csv(os.path.join(target_dir,str(object_name + '_Ap' + str(np.round(ap, 1)) + '_phot.csv')))
 
     return master_df
-
+ 
 if __name__ == '__main__':
     # Set up the parser
     parser = argparse.ArgumentParser(description='Perform moving object photometry on difference images')
